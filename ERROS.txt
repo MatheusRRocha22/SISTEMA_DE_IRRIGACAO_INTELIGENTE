@@ -1,0 +1,109 @@
+Aqui está um resumo de todos os cenários de falha e o que o sistema faz em cada um:
+
+---
+
+## Commander cai
+
+- Regionais detectam via heartbeat timeout (~20s)
+- Iniciam eleição Bully entre si
+- Regional com maior rank vence e assume Commander Duties
+- Abre porta 5000, executa workflow, gerencia migração de setores
+- Busca previsões meteorológicas de todas as zonas conhecidas
+- Sensores continuam funcionando normalmente — não percebem a troca
+
+**Quando commander volta:**
+- Anuncia COORDINATOR com rank máximo
+- Regional cede liderança e fecha porta 5000
+- Tudo volta ao normal
+
+---
+
+## Regional cai
+
+- Commander detecta via desconexão TCP
+- Setores do regional offline são migrados para o regional com menos carga
+- Regional que recebeu os setores busca previsão meteorológica da zona migrada
+- Sensores desses setores ficam sem resposta TCP → entram em reconnectLoop a cada 5s → conectam no regional substituto automaticamente
+
+**Quando regional volta:**
+- Anuncia recuperação ao commander
+- Commander ordena devolução dos setores ao regional original
+- Sensores reconectam no regional original
+
+---
+
+## Sensor cai
+
+- Regional detecta via heartbeat UDP timeout (60s)
+- Marca sensor como offline
+- Se sensor estava com o mutex de irrigação, o lock é liberado automaticamente
+- Outros sensores não são afetados
+
+**Quando sensor volta:**
+- Reconecta TCP no regional
+- Re-registra automaticamente
+- Retoma leituras e irrigação normalmente
+
+---
+
+## Commander cai + todos os regionais caem
+
+- Sensores ficam em reconnectLoop tentando 5100 e 5200 a cada 5s
+- Nenhuma irrigação acontece enquanto todos estão offline
+
+**Quando qualquer regional volta:**
+- Sobe imediatamente na porta original (5100 ou 5200) ✅
+- Tenta conectar no commander por ~20s (4 tentativas)
+- Commander não responde → inicia eleição → assume Commander Duties sozinho
+- Sensores reconectam automaticamente no próximo ciclo de retry ✅
+- Irrigação retoma normalmente
+
+---
+
+## Regional B está como commander, Regional A volta com rank maior
+
+- Regional A sobe na porta 5100
+- Conecta na porta 5000 (Regional B como commander)
+- Detecta que coordenador atual tem rank menor
+- Inicia eleição → vence → assume Commander Duties
+- Regional B cede liderança e vira subordinado novamente
+
+---
+
+## Redis cai
+
+- Circuit breaker detecta e seta cliente como nil
+- Cache de previsão meteorológica: miss sempre → busca direto na API (mais chamadas, mas funciona)
+- Eventos: só ficam em memória (perdidos no restart)
+- Mutex: cai para MutexCoordinator local in-memory
+- Heartbeat: cai para polling local do HeartbeatMonitor
+- Estado global: não persiste entre restarts
+- Tenta reconectar automaticamente a cada 30s
+
+**Sistema continua funcionando 100%** — só perde persistência e cache
+
+---
+
+## Dois regionais iniciam eleição ao mesmo tempo
+
+- Ambos enviam ELECTION diretamente entre si via TCP (não passa pelo commander)
+- Regional com rank menor recebe ELECTION do maior → responde OK → desiste
+- Regional com rank maior não recebe nenhum OK → vence → anuncia COORDINATOR
+- Se ambos se declaram coordenadores (race condition de timeout): o que tiver rank maior prevalece quando o COORDINATOR chegar ao outro
+
+---
+
+## Previsão meteorológica indisponível (API offline)
+
+- fetchWeather retorna erro
+- Sistema mantém a última previsão conhecida em memória e no Redis
+- Se não houver previsão alguma: workflow irriga pelo déficit de umidade puro (comportamento conservador — não deixa planta morrer, mas pode irrigar desnecessariamente se for chover)
+
+---
+
+## Rede particionada (regional não consegue falar com commander)
+
+- Regional detecta commander offline → inicia eleição
+- Como não recebe resposta de ninguém → vence sozinho → assume Commander Duties
+- Dois "comandantes" podem operar em paralelo em partições diferentes
+- Quando rede volta: o de maior rank prevalece via COORDINATOR
